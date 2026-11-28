@@ -1,11 +1,12 @@
 # Go Monitor
 
-Monitor de sistema leve escrito em Go que publica métricas de **temperatura da CPU**, **uso de memória RAM** e **uso de disco** via **MQTT** a cada intervalo configurável.
+Monitor de sistema leve escrito em Go que publica métricas de **uso e temperatura da CPU**, **uso de memória RAM** e **uso de disco** via **MQTT** a cada intervalo configurável.
 
 Projetado para rodar em um container Docker e coletar métricas do **host** (não do container), ideal para dispositivos como o **Orange Pi 4 Pro** (Rockchip RK3588) e o **Orange Pi PC Plus** (Allwinner H3).
 
 ## 📦 Funcionalidades
 
+- 🔥 **Uso da CPU** — percentual medido entre duas leituras consecutivas de `/proc/stat` (0–100%)
 - 🌡️ **Temperatura da CPU** — lida diretamente do sysfs do host (`k10temp`/`coretemp`/`x86_pkg_temp`)
 - 🧠 **Uso de memória RAM** — usado, total, percentual e valores formatados (MB/GB)
 - 💾 **Uso de disco** — usado, total, percentual e valores formatados (MB/GB)
@@ -70,6 +71,7 @@ As métricas são publicadas como **JSON** no tópico MQTT:
 
 ```json
 {
+  "cpu_percent": 12.3,
   "cpu_temperature": 50.0,
   "ram_used": 7508373504,
   "ram_total": 33489620992,
@@ -88,6 +90,7 @@ As métricas são publicadas como **JSON** no tópico MQTT:
 
 | Campo | Tipo | Descrição |
 | --- | --- | --- |
+| `cpu_percent` | float | Uso total da CPU em % (0–100, uma casa decimal) |
 | `cpu_temperature` | float | Temperatura da CPU em °C |
 | `ram_used` / `ram_total` | uint64 | Bytes usados/totais de RAM |
 | `ram_percent` | int | Percentual de RAM usado |
@@ -137,6 +140,8 @@ network_mode: host      # métricas refletem o host
 ```
 
 > **ATENÇÃO**: o sysfs (`/sys`) é montado **automaticamente** pelo Docker no container, então a temperatura usa `SYSFS_ROOT=/sys` padrão e não precisa de volume extra. Se em modo `verbose` a temperatura vier `0`, use o diagnóstico abaixo.
+>
+> O uso da CPU é lido de `/proc/stat`, que o container enxerga do **host** (o Docker não isola esse arquivo), então não é necessário volume adicional.
 
 ## 🔍 Diagnóstico do sensor de temperatura no Orange Pi PC Plus
 
@@ -184,7 +189,7 @@ docker run -d \
 go test ./...
 ```
 
-O teste valida que a leitura de temperatura da CPU retorna um valor dentro da faixa esperada (20–100°C).
+O teste valida que o uso da CPU retorna um valor entre 0–100% e que a leitura de temperatura da CPU retorna um valor dentro da faixa esperada (20–100°C).
 
 ## 📁 Estrutura do projeto
 
@@ -202,7 +207,7 @@ O teste valida que a leitura de temperatura da CPU retorna um valor dentro da fa
 ## 🔧 Dependências
 
 - [`eclipse/paho.mqtt.golang`](https://github.com/eclipse/paho.mqtt.golang) — cliente MQTT
-- [`shirou/gopsutil`](https://github.com/shirou/gopsutil) — métricas de memória e disco
+- [`shirou/gopsutil`](https://github.com/shirou/gopsutil) — métricas de CPU, memória e disco
 
 ## 📄 Licença
 

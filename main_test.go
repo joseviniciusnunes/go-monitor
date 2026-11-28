@@ -2,6 +2,16 @@ package main
 
 import "testing"
 
+func TestReadCPUPercent(t *testing.T) {
+	// A leitura usa uma janela de amostragem real de /proc/stat.
+	for i := 0; i < 2; i++ {
+		pct := readCPUPercent()
+		if pct < 0 || pct > 100 {
+			t.Errorf("Uso de CPU fora do esperado (%v%%), deve estar entre 0-100", pct)
+		}
+	}
+}
+
 func TestReadCPUTemperature(t *testing.T) {
 	temp := readCPUTemperature("/sys")
 	if temp < 20 || temp > 100 {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/mem"
 )
@@ -103,6 +105,7 @@ func getEnvInt(key string, def int) int {
 
 // Metrics agrupa as métricas publicadas via MQTT.
 type Metrics struct {
+	CPUPercent         float64 `json:"cpu_percent"`
 	CPUTemperature     float64 `json:"cpu_temperature"`
 	RAMUsed            uint64  `json:"ram_used"`
 	RAMTotal           uint64  `json:"ram_total"`
@@ -205,6 +208,7 @@ func publishDiscovery(client mqtt.Client, cfg Config) {
 		formatted string // template do valor formatado (ex.: "{{ value_json.ram_used_formatted }}")
 	}{
 		{"CPU Temperature", "cpu_temperature", "°C", "mdi:thermometer", "{{ value_json.cpu_temperature }}°C"},
+		{"CPU Usage", "cpu_percent", "%", "mdi:cpu-64-bit", "{{ value_json.cpu_percent }}%"},
 		{"RAM Used", "ram_used", "B", "mdi:memory", "{{ value_json.ram_used_formatted }}"},
 		{"RAM Total", "ram_total", "B", "mdi:memory", "{{ value_json.ram_total_formatted }}"},
 		{"RAM Percent", "ram_percent", "%", "mdi:memory", "{{ value_json.ram_percent }}%"},
@@ -267,7 +271,7 @@ func sanitizeID(s string) string {
 	return b.String()
 }
 
-// collectMetrics coleta temperatura da CPU, uso de RAM e uso de disco.
+// collectMetrics coleta uso e temperatura da CPU, uso de RAM e uso de disco.
 func collectMetrics(cfg Config) Metrics {
 	m := Metrics{Timestamp: time.Now().Unix()}
 
@@ -275,6 +279,7 @@ func collectMetrics(cfg Config) Metrics {
 		m.Hostname = hn
 	}
 
+	m.CPUPercent = readCPUPercent()
 	m.CPUTemperature = readCPUTemperature(cfg.SysfsRoot)
 	if cfg.verbose() {
 		logThermalZones(cfg.SysfsRoot + "/class/thermal")
@@ -314,6 +319,23 @@ func formatBytes(b uint64) string {
 	default:
 		return fmt.Sprintf("%d B", b)
 	}
+}
+
+// cpuSampleInterval é a janela de amostragem do uso da CPU. Com uma janela
+// maior que zero o gopsutil compara duas leituras de /proc/stat, retornando o
+// percentual do próprio intervalo — e não a média desde o boot, que seria o
+// resultado da primeira chamada no modo "desde a última chamada".
+const cpuSampleInterval = 200 * time.Millisecond
+
+// readCPUPercent mede o uso total da CPU (0-100) em uma janela curta de
+// amostragem. Retorna 0 se a leitura não estiver disponível.
+func readCPUPercent() float64 {
+	percents, err := cpu.Percent(cpuSampleInterval, false)
+	if err != nil || len(percents) == 0 {
+		return 0
+	}
+	// Arredonda para uma casa decimal (ex.: 12.34 -> 12.3).
+	return math.Round(percents[0]*10) / 10
 }
 
 // readCPUTemperature lê a temperatura da CPU diretamente do sysfs do host.
