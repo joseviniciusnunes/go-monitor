@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -37,6 +38,12 @@ type Config struct {
 	SysfsRoot string
 	// DiskPath é o caminho da partição a monitorar (ex.: /host/root).
 	DiskPath string
+	// ExtraDiskPath é o caminho onde um disco adicional (ex.: USB externo) está
+	// montado, já visível de dentro do container. Vazio desabilita o sensor.
+	ExtraDiskPath string
+	// ExtraDiskName é o apelido do disco adicional exibido no Home Assistant.
+	// Se vazio, usa o nome do diretório de montagem.
+	ExtraDiskName string
 	// DiscoveryPrefix é o prefixo do MQTT discovery do Home Assistant (ex.: homeassistant).
 	DiscoveryPrefix string
 	// DeviceName é o nome do dispositivo exibido no Home Assistant.
@@ -45,6 +52,11 @@ type Config struct {
 	// MQTT padrão, o ID do dispositivo no HA e o client ID do broker.
 	// Deve ser diferente para cada monitor rodando na mesma rede.
 	MonitorID string
+	// ConnectTimeout é o tempo máximo de cada tentativa de conexão MQTT.
+	ConnectTimeout time.Duration
+	// ConnectRetryInterval é o intervalo entre tentativas enquanto o broker
+	// estiver indisponível.
+	ConnectRetryInterval time.Duration
 }
 
 // loadConfig lê as configurações de variáveis de ambiente.
@@ -53,6 +65,27 @@ func loadConfig() Config {
 	monitorID := sanitizeID(getEnv("MONITOR_ID", getEnv("DEVICE_NAME", "default")))
 	if monitorID == "" {
 		monitorID = "default"
+	}
+
+	// Disco adicional opcional (ex.: HD/SSD USB). O caminho deve ser o ponto de
+	// montagem visível de dentro do container.
+	extraDiskPath := getEnv("EXTRA_DISK_PATH", "")
+	extraDiskName := getEnv("EXTRA_DISK_NAME", "")
+	if extraDiskPath != "" && extraDiskName == "" {
+		extraDiskName = filepath.Base(filepath.Clean(extraDiskPath))
+		if extraDiskName == "/" || extraDiskName == "." {
+			extraDiskName = "Extra Disk"
+		}
+	}
+
+	// Política de conexão MQTT (em segundos).
+	connectTimeout := time.Duration(getEnvInt("MQTT_CONNECT_TIMEOUT", int(mqttConnectTimeout/time.Second))) * time.Second
+	if connectTimeout <= 0 {
+		connectTimeout = mqttConnectTimeout
+	}
+	connectRetryInterval := time.Duration(getEnvInt("MQTT_RETRY_INTERVAL", int(mqttConnectRetryInterval/time.Second))) * time.Second
+	if connectRetryInterval <= 0 {
+		connectRetryInterval = mqttConnectRetryInterval
 	}
 
 	return Config{
@@ -64,9 +97,14 @@ func loadConfig() Config {
 		LogLevel:        getEnv("LOG_LEVEL", logLevelError),
 		SysfsRoot:       getEnv("SYSFS_ROOT", "/sys"),
 		DiskPath:        getEnv("DISK_PATH", "/"),
+		ExtraDiskPath:   extraDiskPath,
+		ExtraDiskName:   extraDiskName,
 		DiscoveryPrefix: getEnv("DISCOVERY_PREFIX", "homeassistant"),
 		DeviceName:      getEnv("DEVICE_NAME", "Go Monitor"),
 		MonitorID:       monitorID,
+
+		ConnectTimeout:       connectTimeout,
+		ConnectRetryInterval: connectRetryInterval,
 	}
 }
 
@@ -103,6 +141,20 @@ func getEnvInt(key string, def int) int {
 	return def
 }
 
+// ExtraDiskMetrics agrupa as métricas de um disco adicional (ex.: USB externo).
+// Quando o caminho não está montado, todos os valores ficam zerados e
+// Mounted=false, para não reportar o uso do sistema de arquivos raiz.
+type ExtraDiskMetrics struct {
+	Name           string `json:"name"`
+	Path           string `json:"path"`
+	Mounted        bool   `json:"mounted"`
+	Used           uint64 `json:"used"`
+	Total          uint64 `json:"total"`
+	Percent        int    `json:"percent"`
+	UsedFormatted  string `json:"used_formatted"`
+	TotalFormatted string `json:"total_formatted"`
+}
+
 // Metrics agrupa as métricas publicadas via MQTT.
 type Metrics struct {
 	CPUPercent         float64 `json:"cpu_percent"`
@@ -117,59 +169,106 @@ type Metrics struct {
 	DiskPercent        int     `json:"disk_percent"`
 	DiskUsedFormatted  string  `json:"disk_used_formatted"`
 	DiskTotalFormatted string  `json:"disk_total_formatted"`
-	Hostname           string  `json:"hostname"`
-	Timestamp          int64   `json:"timestamp"`
+	// ExtraDisk só é publicado quando EXTRA_DISK_PATH está configurado.
+	ExtraDisk *ExtraDiskMetrics `json:"extra_disk,omitempty"`
+	Hostname  string            `json:"hostname"`
+	Timestamp int64             `json:"timestamp"`
 }
+
+// Valores padrão da política de conexão MQTT (podem ser alterados por
+// MQTT_CONNECT_TIMEOUT e MQTT_RETRY_INTERVAL, em segundos).
+const (
+	// mqttConnectTimeout é o tempo máximo de cada tentativa de conexão.
+	mqttConnectTimeout = 5 * time.Second
+	// mqttConnectRetryInterval é o intervalo entre tentativas enquanto o
+	// broker estiver indisponível.
+	mqttConnectRetryInterval = 30 * time.Second
+)
 
 func main() {
 	cfg := loadConfig()
 
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+
+	run(cfg, stop)
+}
+
+// run conecta, publica no intervalo configurado e tenta reconectar a cada
+// cfg.ConnectRetryInterval até receber um sinal em stop.
+func run(cfg Config, stop <-chan os.Signal) {
 	client := newMQTTClient(cfg)
-	if token := client.Connect(); token.Wait() && token.Error() != nil {
-		cfg.logError("Erro ao conectar ao broker MQTT: %v", token.Error())
-		log.Fatal("Encerrando por falha de conexão")
-	}
 	defer client.Disconnect(250)
 
-	// Publica o discovery do Home Assistant para os sensores.
-	publishDiscovery(client, cfg)
-
-	// Publica imediatamente e depois a cada intervalo configurado.
-	publish(client, cfg)
+	// Tentativa inicial. Se o broker estiver fora do ar o processo NÃO encerra:
+	// as próximas tentativas acontecem a cada cfg.ConnectRetryInterval.
+	connect(client, cfg)
 
 	ticker := time.NewTicker(cfg.PublishInterval)
 	defer ticker.Stop()
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	// Ticker dedicado à reconexão, independente do intervalo de publicação.
+	retryTicker := time.NewTicker(cfg.ConnectRetryInterval)
+	defer retryTicker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
+			// Sem conexão, a publicação é pulada; a reconexão é feita pelo
+			// retryTicker para manter a cadência configurada.
+			if !client.IsConnectionOpen() {
+				continue
+			}
 			publish(client, cfg)
-		case <-sig:
+		case <-retryTicker.C:
+			if client.IsConnectionOpen() {
+				continue
+			}
+			cfg.logInfo("Broker MQTT indisponível, tentando reconectar...")
+			connect(client, cfg)
+		case <-stop:
 			cfg.logInfo("Encerrando...")
 			return
 		}
 	}
 }
 
-// newMQTTClient configura e retorna um cliente MQTT com reconexão automática.
+// newMQTTClient configura e retorna um cliente MQTT. A reconexão é controlada
+// pelo run (uma tentativa a cada cfg.ConnectRetryInterval, com timeout de
+// cfg.ConnectTimeout), por isso o auto-reconnect do paho é desativado: ele só
+// age depois de uma primeira conexão bem-sucedida e usa backoff exponencial
+// (até 10 minutos entre tentativas por padrão).
 func newMQTTClient(cfg Config) mqtt.Client {
 	opts := mqtt.NewClientOptions().
 		AddBroker(cfg.Broker).
 		SetClientID("go-monitor-" + cfg.MonitorID).
 		SetUsername(cfg.User).
 		SetPassword(cfg.Password).
-		SetAutoReconnect(true).
-		SetConnectRetryInterval(5 * time.Second).
-		SetConnectTimeout(5 * time.Second)
-
-	opts.SetOnConnectHandler(func(c mqtt.Client) {
-		cfg.logInfo("Conectado ao broker MQTT")
-	})
+		SetAutoReconnect(false).
+		SetConnectRetry(false).
+		SetConnectTimeout(cfg.ConnectTimeout)
 
 	return mqtt.NewClient(opts)
+}
+
+// connect faz uma única tentativa de conexão, limitada a cfg.ConnectTimeout.
+// Em caso de sucesso republica o discovery e envia as métricas imediatamente,
+// para o Home Assistant não ficar sem dados até o próximo intervalo.
+func connect(client mqtt.Client, cfg Config) bool {
+	token := client.Connect()
+	if !token.WaitTimeout(cfg.ConnectTimeout) {
+		cfg.logError("Timeout (%s) ao conectar ao broker MQTT", cfg.ConnectTimeout)
+		return false
+	}
+	if err := token.Error(); err != nil {
+		cfg.logError("Erro ao conectar ao broker MQTT: %v", err)
+		return false
+	}
+
+	cfg.logInfo("Conectado ao broker MQTT")
+	publishDiscovery(client, cfg)
+	publish(client, cfg)
+	return true
 }
 
 // publish coleta as métricas e as publica no tópico MQTT.
@@ -191,22 +290,21 @@ func publish(client mqtt.Client, cfg Config) {
 	cfg.logInfo("Métricas publicadas em %s", cfg.Topic)
 }
 
-// publishDiscovery publica os configs de discovery do Home Assistant
-// para cada sensor, permitindo que o HA os descubra automaticamente.
-func publishDiscovery(client mqtt.Client, cfg Config) {
-	// Identificador ÚNICO do dispositivo por instância, derivado do
-	// MONITOR_ID (variável de ambiente que deve ser única por monitor).
-	deviceID := "go-monitor-" + cfg.MonitorID
+// sensorDef descreve um sensor numérico publicado no discovery do Home
+// Assistant. key é o caminho da chave no JSON (ex.: "ram_used" ou
+// "extra_disk.used") e formatted é o template exibido nos atributos.
+type sensorDef struct {
+	name      string
+	key       string
+	unit      string
+	icon      string
+	formatted string
+}
 
-	// Cada sensor é um par (nome, chave do JSON nas métricas) e o template
-	// do valor formatado exibido nos atributos.
-	sensors := []struct {
-		name      string
-		key       string
-		unit      string
-		icon      string
-		formatted string // template do valor formatado (ex.: "{{ value_json.ram_used_formatted }}")
-	}{
+// discoverySensors monta a lista de sensores publicados no discovery,
+// incluindo os do disco adicional quando ele estiver configurado.
+func discoverySensors(cfg Config) []sensorDef {
+	sensors := []sensorDef{
 		{"CPU Temperature", "cpu_temperature", "°C", "mdi:thermometer", "{{ value_json.cpu_temperature }}°C"},
 		{"CPU Usage", "cpu_percent", "%", "mdi:cpu-64-bit", "{{ value_json.cpu_percent }}%"},
 		{"RAM Used", "ram_used", "B", "mdi:memory", "{{ value_json.ram_used_formatted }}"},
@@ -217,7 +315,34 @@ func publishDiscovery(client mqtt.Client, cfg Config) {
 		{"Disk Percent", "disk_percent", "%", "mdi:harddisk", "{{ value_json.disk_percent }}%"},
 	}
 
-	for _, s := range sensors {
+	// Sensores do disco adicional (ex.: USB externo), quando configurado.
+	if cfg.ExtraDiskPath != "" {
+		name := cfg.ExtraDiskName
+		sensors = append(sensors,
+			sensorDef{name + " Used", "extra_disk.used", "B", "mdi:usb-flash-drive", "{{ value_json.extra_disk.used_formatted }}"},
+			sensorDef{name + " Total", "extra_disk.total", "B", "mdi:usb-flash-drive", "{{ value_json.extra_disk.total_formatted }}"},
+			sensorDef{name + " Percent", "extra_disk.percent", "%", "mdi:usb-flash-drive", "{{ value_json.extra_disk.percent }}%"},
+		)
+	}
+
+	return sensors
+}
+
+// publishDiscovery publica os configs de discovery do Home Assistant
+// para cada sensor, permitindo que o HA os descubra automaticamente.
+func publishDiscovery(client mqtt.Client, cfg Config) {
+	// Identificador ÚNICO do dispositivo por instância, derivado do
+	// MONITOR_ID (variável de ambiente que deve ser única por monitor).
+	deviceID := "go-monitor-" + cfg.MonitorID
+
+	device := map[string]any{
+		"identifiers":  []string{deviceID},
+		"name":         cfg.DeviceName,
+		"manufacturer": "go-monitor",
+		"model":        cfg.DeviceName,
+	}
+
+	for _, s := range discoverySensors(cfg) {
 		// Tópico de discovery: <prefix>/sensor/<device_id>/<object_id>/config
 		objectID := sanitizeID(s.name)
 		topic := fmt.Sprintf("%s/sensor/%s/%s/config", cfg.DiscoveryPrefix, deviceID, objectID)
@@ -234,12 +359,7 @@ func publishDiscovery(client mqtt.Client, cfg Config) {
 			// Atributos: valor formatado e data da última leitura.
 			"json_attributes_topic":    cfg.Topic,
 			"json_attributes_template": fmt.Sprintf("{\"formatted\": \"%s\", \"last_reading\": \"{{ value_json.timestamp | timestamp_local }}\"}", s.formatted),
-			"device": map[string]any{
-				"identifiers":  []string{deviceID},
-				"name":         cfg.DeviceName,
-				"manufacturer": "go-monitor",
-				"model":        cfg.DeviceName,
-			},
+			"device":                   device,
 		}
 
 		data, err := json.Marshal(payload)
@@ -256,6 +376,49 @@ func publishDiscovery(client mqtt.Client, cfg Config) {
 		}
 		cfg.logInfo("Discovery publicado para %s em %s", s.name, topic)
 	}
+
+	if cfg.ExtraDiskPath != "" {
+		publishExtraDiskMounted(client, cfg, deviceID, device)
+	}
+}
+
+// extraDiskMountedConfig monta o tópico e o payload do binary_sensor que
+// informa se o disco adicional está montado (ON) ou não (OFF).
+func extraDiskMountedConfig(cfg Config, deviceID string, device map[string]any) (string, map[string]any) {
+	name := cfg.ExtraDiskName + " Mounted"
+	objectID := sanitizeID(name)
+	// Tópico de discovery: <prefix>/binary_sensor/<device_id>/<object_id>/config
+	topic := fmt.Sprintf("%s/binary_sensor/%s/%s/config", cfg.DiscoveryPrefix, deviceID, objectID)
+
+	payload := map[string]any{
+		"name":           name,
+		"unique_id":      deviceID + "_" + objectID,
+		"state_topic":    cfg.Topic,
+		"value_template": "{{ 'ON' if value_json.extra_disk.mounted else 'OFF' }}",
+		"icon":           "mdi:usb-flash-drive",
+		"device":         device,
+	}
+	return topic, payload
+}
+
+// publishExtraDiskMounted publica o binary_sensor de status de montagem.
+func publishExtraDiskMounted(client mqtt.Client, cfg Config, deviceID string, device map[string]any) {
+	topic, payload := extraDiskMountedConfig(cfg, deviceID, device)
+	name := cfg.ExtraDiskName + " Mounted"
+
+	data, err := json.Marshal(payload)
+	if err != nil {
+		cfg.logError("Erro ao serializar discovery de %s: %v", name, err)
+		return
+	}
+
+	token := client.Publish(topic, 0, true, data)
+	token.Wait()
+	if token.Error() != nil {
+		cfg.logError("Erro ao publicar discovery de %s: %v", name, token.Error())
+		return
+	}
+	cfg.logInfo("Discovery publicado para %s em %s", name, topic)
 }
 
 // sanitizeID remove caracteres inválidos para IDs do Home Assistant.
@@ -301,7 +464,90 @@ func collectMetrics(cfg Config) Metrics {
 		m.DiskTotalFormatted = formatBytes(du.Total)
 	}
 
+	if cfg.ExtraDiskPath != "" {
+		m.ExtraDisk = collectExtraDisk(cfg.ExtraDiskPath, cfg.ExtraDiskName)
+	}
+
 	return m
+}
+
+// collectExtraDisk coleta o uso de um disco adicional (ex.: USB externo). Se o
+// caminho não for um ponto de montagem ativo — disco desconectado, por exemplo
+// — devolve as métricas zeradas com mounted=false, evitando reportar o uso do
+// sistema de arquivos raiz onde o diretório de montagem fica.
+func collectExtraDisk(path, name string) *ExtraDiskMetrics {
+	d := &ExtraDiskMetrics{
+		Name:           name,
+		Path:           path,
+		UsedFormatted:  formatBytes(0),
+		TotalFormatted: formatBytes(0),
+	}
+
+	if !isMounted(path) {
+		return d
+	}
+
+	du, err := disk.Usage(path)
+	if err != nil {
+		return d
+	}
+
+	d.Mounted = true
+	d.Used = du.Used
+	d.Total = du.Total
+	d.Percent = int(du.UsedPercent)
+	d.UsedFormatted = formatBytes(du.Used)
+	d.TotalFormatted = formatBytes(du.Total)
+	return d
+}
+
+// isMounted informa se o caminho é um ponto de montagem ativo. Sem essa
+// verificação, um disco externo desconectado seria reportado com o uso do
+// sistema de arquivos raiz, pois o diretório de montagem continua existindo.
+func isMounted(path string) bool {
+	target := filepath.Clean(path)
+
+	info, err := os.Stat(target)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+
+	// 1) Se o device do caminho difere do device do diretório pai, então o
+	// caminho é um ponto de montagem. Funciona também para bind mounts.
+	if dev, err := deviceID(target); err == nil {
+		if parent := filepath.Dir(target); parent != target {
+			if parentDev, err := deviceID(parent); err == nil && parentDev != dev {
+				return true
+			}
+		}
+	}
+
+	// 2) Bind mounts de um subdiretório podem manter o mesmo device do pai;
+	// nesse caso confere a lista de montagens ativas. all=true inclui bind
+	// mounts e sistemas de arquivos como vfat/exfat.
+	parts, err := disk.Partitions(true)
+	if err != nil {
+		return false
+	}
+	for _, p := range parts {
+		if filepath.Clean(p.Mountpoint) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// deviceID retorna o identificador do device (st_dev) do caminho.
+func deviceID(path string) (uint64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, fmt.Errorf("stat sem informações de device")
+	}
+	return uint64(st.Dev), nil
 }
 
 // formatBytes converte bytes em uma representação legível (KB/MB/GB).

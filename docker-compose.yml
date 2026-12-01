@@ -5,13 +5,17 @@ services:
     # Orange Pi PC Plus (Allwinner H3, ARMv7): platform: linux/arm/v7
     # platform: linux/arm/v7
     # Tag da imagem: mantenha em sincronia com a VERSION do build.yml
-    image: ghcr.io/joseviniciusnunes/go-monitor:2.0.0
+    image: ghcr.io/joseviniciusnunes/go-monitor:2.3.0
     container_name: go-monitor
     restart: unless-stopped
     environment:
       MQTT_BROKER: "tcp://192.168.1.100:1883"
       MQTT_USER: "admin"
       MQTT_PASSWORD: "*******"
+      # Política de reconexão MQTT (em segundos): timeout de cada tentativa e
+      # intervalo entre tentativas enquanto o broker estiver fora do ar.
+      # MQTT_CONNECT_TIMEOUT: "5"
+      # MQTT_RETRY_INTERVAL: "30"
       # MONITOR_ID: identificador ÚNICO desta instância. O tópico MQTT é
       # SEMPRE montado pelo código como /homeassistant/go-monitor/<MONITOR_ID>/metrics,
       # além do ID do dispositivo no Home Assistant e o client ID do broker.
@@ -26,6 +30,12 @@ services:
       # Caminhos do host montados no container
       SYSFS_ROOT: "/sys"
       DISK_PATH: "/host/root"
+      # Disco adicional opcional (ex.: HD/SSD USB). EXTRA_DISK_PATH é o ponto de
+      # montagem como ele aparece DENTRO do container e EXTRA_DISK_NAME é o
+      # apelido mostrado no Home Assistant (se vazio, usa o nome da pasta).
+      # Se o disco não estiver montado, as métricas são publicadas como 0.
+      # EXTRA_DISK_PATH: "/host/root/media/usb"
+      # EXTRA_DISK_NAME: "usb-backup"
       # Prefixo do MQTT discovery do Home Assistant
       DISCOVERY_PREFIX: "homeassistant"
       # Nome do dispositivo exibido no Home Assistant
@@ -33,6 +43,9 @@ services:
     volumes:
       # Monta a raiz do host para ler o uso do disco
       - /:/host/root:ro
+      # Alternativa para o disco extra: mapeie o ponto de montagem do USB
+      # diretamente (nesse caso use EXTRA_DISK_PATH="/media/usb").
+      # - /media/usb:/media/usb:ro
     # Modo host para que as métricas reflitam o host (não o container)
     network_mode: host
     # Necessário para ler o sysfs do host (temperatura da CPU)
